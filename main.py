@@ -61,13 +61,30 @@ def momentum(closes, lookback):
     return closes[-1] / closes[-lookback - 1] - 1.0
 
 
+def volatility(closes, lookback=12):
+    """Stdev of hourly log returns over the recent window (0.0 if short)."""
+    window = closes[-(lookback + 1):]
+    if len(window) < 4 or any(price <= 0 for price in window):
+        return 0.0
+    returns = [math.log(window[i] / window[i - 1])
+               for i in range(1, len(window))]
+    mean = sum(returns) / len(returns)
+    return math.sqrt(sum((r - mean) ** 2 for r in returns) / len(returns))
+
+
 def score(closes):
-    """Blended momentum score; needs MIN_HISTORY closes to be meaningful."""
+    """Volatility-adjusted blended momentum; None until history is warm.
+
+    Dividing by recent volatility keeps a wild memecoin spike from outranking
+    a steadier climb of the same size: the harness charges slippage and pool
+    impact on every round trip, so calm trends are worth more per unit risk.
+    """
     if len(closes) < MIN_HISTORY:
         return None
-    return (0.45 * momentum(closes, 6)
-            + 0.35 * momentum(closes, 12)
-            + 0.20 * momentum(closes, min(24, len(closes) - 1)))
+    raw = (0.45 * momentum(closes, 6)
+           + 0.35 * momentum(closes, 12)
+           + 0.20 * momentum(closes, min(24, len(closes) - 1)))
+    return raw / (1.0 + 10.0 * volatility(closes))
 
 
 def trend_ok(closes):
@@ -95,6 +112,9 @@ class Bot:
         self.positions = {}       # symbol -> {"qty": int, "cost": int}
         self.seq = -1
         self.order_counter = 0
+        self.peaks = {}           # symbol -> highest close since entry
+        self.cooldown_until = {}  # symbol -> first seq it may re-enter
+        self.orders_placed = 0
 
     # -- accounting helpers -------------------------------------------------
     def position_value(self, symbol):
@@ -142,13 +162,36 @@ class Bot:
             if value is not None:
                 scores[symbol] = value
 
+        # Market breadth: share of scored names still in an uptrend.  In a
+        # narrow tape the entry bar rises and position size shrinks, because
+        # a lone green name in a red market is usually noise, not rotation.
+        breadth = (sum(1 for s in scores if trend_ok(self.closes[s]))
+                   / len(scores)) if scores else 0.0
+        entry_bar = ENTRY_SCORE if breadth >= 0.35 else ENTRY_SCORE * 1.8
+        size_scale = 1.0 if breadth >= 0.35 else 0.6
+        # Guardrail pacing: the harness wants a minimum number of trades, so
+        # late in the window a bot that has barely traded accepts the best
+        # still-positive trend at reduced size instead of sitting out.
+        pacing = self.seq >= 40 and self.orders_placed < 8
+        if pacing:
+            entry_bar = min(entry_bar, 0.001)
+            size_scale = min(size_scale, 0.7)
+
         orders = []
-        # Exits first: trend break or clearly negative momentum.
+        # Exits first: trend break, negative momentum, or a 6% give-back
+        # from the highest close seen since entry (trailing stop).
         for symbol in sorted(self.positions):
+            closes = self.closes[symbol]
+            if closes:
+                self.peaks[symbol] = max(self.peaks.get(symbol, closes[-1]),
+                                         closes[-1])
             value = scores.get(symbol)
-            if value is None:
+            if value is None or not closes:
                 continue
-            if value < EXIT_SCORE or not trend_ok(self.closes[symbol]):
+            peak = self.peaks.get(symbol, closes[-1])
+            trailing_break = peak > 0 and closes[-1] < peak * 0.94
+            if value < EXIT_SCORE or trailing_break \
+                    or not trend_ok(closes):
                 orders.append({
                     "side": "sell",
                     "client_id": self.next_client_id(),
@@ -156,13 +199,16 @@ class Bot:
                     "qty": str(self.positions[symbol]["qty"]),
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
+                self.peaks.pop(symbol, None)
+                self.cooldown_until[symbol] = self.seq + 3
 
         exiting = {order["symbol"] for order in orders}
         held = [s for s in self.positions if s not in exiting]
         ranked = sorted(
             (s for s in scores
              if s not in self.positions
-             and scores[s] > ENTRY_SCORE
+             and self.seq >= self.cooldown_until.get(s, 0)
+             and scores[s] > entry_bar
              and trend_ok(self.closes[s])),
             key=lambda s: (-scores[s], s),
         )
@@ -170,7 +216,7 @@ class Bot:
         min_notional = int(self.fees["min_notional_quote_units"])
         budget = self.cash
         for symbol in ranked[:max(0, slots)]:
-            target = TARGET_WEIGHT_BPS * self.equity // 10000
+            target = int(TARGET_WEIGHT_BPS * size_scale) * self.equity // 10000
             spend = min(target, self.weight_room(symbol), budget)
             if spend < max(min_notional, 1):
                 continue
@@ -182,7 +228,9 @@ class Bot:
                 "max_slippage_bps": MAX_SLIPPAGE_BPS,
             })
             budget -= spend
-        return orders[:int(self.caps["max_orders_per_bar"])]
+        orders = orders[:int(self.caps["max_orders_per_bar"])]
+        self.orders_placed += len(orders)
+        return orders
 
 
 def run(stream_in, stream_out):
