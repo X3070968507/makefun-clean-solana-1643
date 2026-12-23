@@ -73,6 +73,15 @@ class StrategyTest(unittest.TestCase):
         self.assertTrue(all(int(o["notional_quote_units"]) <= 2_500_000_000
                             for o in seen if o["side"] == "buy"))
 
+    def test_impact_cap_shrinks_thin_pool_orders(self):
+        bot = bot_module.Bot(hello())
+        thin = batch(0, {"SOL": 150_000_000, "WIF": 2_000_000})
+        thin["bars"][0]["c_depth"] = ["1000000000"]  # $1k pool depth
+        bot.on_batch(thin)
+        cap = bot.impact_cap("SOL")
+        self.assertIsNotNone(cap)
+        self.assertLess(cap, 10_000_000)  # well under a full-size order
+
     def test_protocol_round_trip(self):
         lines = [json.dumps(hello())]
         for seq in range(3):

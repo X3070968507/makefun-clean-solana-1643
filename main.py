@@ -115,6 +115,7 @@ class Bot:
         self.peaks = {}           # symbol -> highest close since entry
         self.cooldown_until = {}  # symbol -> first seq it may re-enter
         self.orders_placed = 0
+        self.equity_peak = self.equity
 
     # -- accounting helpers -------------------------------------------------
     def position_value(self, symbol):
@@ -131,6 +132,31 @@ class Bot:
         """Quote units a buy may still spend under the per-name weight cap."""
         cap = int(self.caps["max_weight_bps"]) * self.equity // 10000
         return max(0, cap - self.position_value(symbol))
+
+    def impact_cap(self, symbol, max_impact_bps=60):
+        """Largest spend whose modelled pool impact stays within budget.
+
+        Each bar carries the pool depth per hop (``c_depth``, raw USDC).
+        Constant-product impact for a trade worth ``a`` is roughly
+        ``a * sum(1/depth)``, so the spend that keeps impact at
+        ``max_impact_bps`` is ``bps/10000 / sum(1/depth)``.  Thin memecoin
+        pools therefore get small orders automatically instead of paying
+        several percent to enter and exit.  Returns None with no depth data.
+        """
+        bar = self.latest.get(symbol)
+        if bar is None or not bar.get("c_depth"):
+            return None
+        depths = [int(d) for d in bar["c_depth"] if int(d) > 0]
+        if not depths:
+            return None
+        # depth is raw USDC (6 decimals); convert the cap to quote units.
+        cap_raw = max_impact_bps / 10000.0 / sum(1.0 / d for d in depths)
+        return int(cap_raw * 10 ** (self.quote_scale - 6))
+
+    def slippage_bps(self, symbol):
+        """Order slippage bound widened a little for volatile names."""
+        extra = int(4000 * volatility(self.closes.get(symbol, [])))
+        return max(90, min(MAX_SLIPPAGE_BPS + 120, 90 + extra))
 
     def next_client_id(self):
         self.order_counter += 1
@@ -176,6 +202,15 @@ class Bot:
         if pacing:
             entry_bar = min(entry_bar, 0.001)
             size_scale = min(size_scale, 0.7)
+        # Equity drawdown guard: after a deep give-back, trade smaller so a
+        # bad window cannot compound into the harness drawdown limit.
+        self.equity_peak = max(self.equity_peak, self.equity)
+        drawdown = (1.0 - self.equity / self.equity_peak
+                    if self.equity_peak > 0 else 0.0)
+        if drawdown > 0.12:
+            size_scale *= 0.5
+        elif drawdown > 0.07:
+            size_scale *= 0.75
 
         orders = []
         # Exits first: trend break, negative momentum, or a 6% give-back
@@ -197,7 +232,7 @@ class Bot:
                     "client_id": self.next_client_id(),
                     "symbol": symbol,
                     "qty": str(self.positions[symbol]["qty"]),
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    "max_slippage_bps": self.slippage_bps(symbol),
                 })
                 self.peaks.pop(symbol, None)
                 self.cooldown_until[symbol] = self.seq + 3
@@ -215,19 +250,45 @@ class Bot:
         slots = min(MAX_HOLDINGS, int(self.caps["max_open_positions"])) - len(held)
         min_notional = int(self.fees["min_notional_quote_units"])
         budget = self.cash
-        for symbol in ranked[:max(0, slots)]:
-            target = int(TARGET_WEIGHT_BPS * size_scale) * self.equity // 10000
-            spend = min(target, self.weight_room(symbol), budget)
+
+        def buy(symbol, want):
+            """Append a buy capped by weight, cash and pool impact."""
+            nonlocal budget
+            spend = min(want, self.weight_room(symbol), budget)
+            cap = self.impact_cap(symbol)
+            if cap is not None:
+                spend = min(spend, cap)
             if spend < max(min_notional, 1):
-                continue
+                return False
             orders.append({
                 "side": "buy",
                 "client_id": self.next_client_id(),
                 "symbol": symbol,
                 "notional_quote_units": str(spend),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                "max_slippage_bps": self.slippage_bps(symbol),
             })
             budget -= spend
+            return True
+
+        # New entries, sized in proportion to conviction (score), so the
+        # strongest trend carries the most weight within the caps.
+        for symbol in ranked[:max(0, slots)]:
+            conviction = max(0.7, min(1.15, 0.75 + 4.0 * scores[symbol]))
+            target = int(TARGET_WEIGHT_BPS * size_scale * conviction) \
+                * self.equity // 10000
+            buy(symbol, target)
+        # Top up a still-strong holding that sits far below target (for
+        # example after an impact-capped first fill), with wide hysteresis
+        # so the bot is not paying fees to rebalance every bar.
+        for symbol in sorted(held):
+            value = scores.get(symbol)
+            if value is None or value <= entry_bar * 1.5:
+                continue
+            target = int(TARGET_WEIGHT_BPS * size_scale) \
+                * self.equity // 10000
+            held_value = self.position_value(symbol)
+            if held_value < target * 0.6:
+                buy(symbol, target - held_value)
         orders = orders[:int(self.caps["max_orders_per_bar"])]
         self.orders_placed += len(orders)
         return orders
